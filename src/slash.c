@@ -681,7 +681,9 @@ static void slash_complete(struct slash *slash)
 			prefix = cur;
 			prefixlen = strlen(prefix->name);
 		} else {
-			prefixlen = slash_prefix_length(prefix->name, cur->name);
+			size_t common_prefix_length = slash_prefix_length(prefix->name, cur->name);
+			if (common_prefix_length < prefixlen)
+				prefixlen = common_prefix_length;
 		}
 	}
 
