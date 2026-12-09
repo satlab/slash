@@ -1,0 +1,5 @@
+option('select', type: 'boolean', value: false, description: 'Use select for interruptible waits')
+option('disable_exit', type: 'boolean', value: false, description: 'Disable the exit command')
+option('linkerscript', type: 'boolean', value: true, description: 'Apply and export the Slash linker script')
+option('tests', type: 'boolean', value: true, description: 'Build Slash tests')
+option('examples', type: 'boolean', value: true, description: 'Build the Slash example')
