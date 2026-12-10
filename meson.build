@@ -4,23 +4,33 @@ project('slash', 'c',
   default_options: ['c_std=gnu11', 'buildtype=minsize'])
 
 compiler = meson.get_compiler('c')
+slash_compile_args = []
+slash_link_args = []
 if compiler.check_header('termios.h')
-  add_global_arguments('-DSLASH_HAVE_TERMIOS_H', language: 'c')
+  slash_compile_args += '-DSLASH_HAVE_TERMIOS_H'
 endif
 
-linkerscript_dir = join_paths(meson.source_root(), 'linkerscript')
-add_global_link_arguments([f'-Wl,-L@linkerscript_dir@', '-Tslash.ld'], language: 'c')
+if get_option('compile_time_commands')
+  slash_compile_args += '-DSLASH_COMPILE_TIME_COMMANDS'
+else
+  linkerscript_dir = join_paths(meson.current_source_dir(), 'linkerscript')
+  slash_link_args = [f'-Wl,-L@linkerscript_dir@', '-Tslash.ld']
+endif
 
 slash_inc = include_directories('include')
-slash_lib = library('slash', 'src/slash.c', include_directories: slash_inc)
-slash_dep = declare_dependency(link_with: slash_lib, include_directories: slash_inc)
+slash_lib = library('slash', 'src/slash.c', include_directories: slash_inc,
+  c_args: slash_compile_args, link_args: slash_link_args)
+slash_dep = declare_dependency(link_with: slash_lib, include_directories: slash_inc,
+  compile_args: slash_compile_args, link_args: slash_link_args)
 
 if not meson.is_subproject()
-  # Test application
   cmocka_dep = dependency('cmocka')
-  slash_test = executable('slash-test', 'test/test.c',  dependencies: [slash_dep, cmocka_dep])
+  if get_option('compile_time_commands')
+    slash_test = executable('slash-test', 'test/slash_init_with_commands_test.c',
+      dependencies: [slash_dep, cmocka_dep])
+  else
+    slash_test = executable('slash-test', 'test/test.c', dependencies: [slash_dep, cmocka_dep])
+    slash_example = executable('slash-example', 'test/example.c', dependencies: slash_dep)
+  endif
   test('test', slash_test)
-
-  # Example application
-  slash_example = executable('slash-example', 'test/example.c', dependencies: slash_dep)
 endif

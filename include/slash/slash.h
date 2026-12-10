@@ -359,6 +359,11 @@ struct slash {
 	int argc;
 	void *context;
 
+#ifdef SLASH_COMPILE_TIME_COMMANDS
+	struct slash_command *commands;
+	size_t command_count;
+#endif
+
 	/* getopt state */
 	char *optarg;
 	int optind;
@@ -405,6 +410,13 @@ void slash_destroy(struct slash *slash);
 int slash_init(struct slash *slash,
 	       char *line, size_t line_size,
 	       char *history, size_t history_size);
+
+#ifdef SLASH_COMPILE_TIME_COMMANDS
+int slash_init_with_commands(struct slash *slash,
+			     char *line, size_t line_size,
+			     char *history, size_t history_size,
+			     struct slash_command *commands, size_t command_count);
+#endif
 
 
 /**

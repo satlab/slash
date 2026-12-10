@@ -34,6 +34,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <assert.h>
 
 #ifdef SLASH_HAVE_TERMIOS_H
 #include <termios.h>
@@ -50,14 +51,21 @@
 #define CONTROL(code) (code - '@')
 #define ESCAPE(code) "\x1b[" code
 
+#ifdef SLASH_COMPILE_TIME_COMMANDS
+#define slash_command_list_for_each(slash, cmd) \
+	for (cmd = (slash)->commands; \
+	     (slash)->command_count != 0 && cmd < (slash)->commands + (slash)->command_count; \
+	     cmd++)
+#else
 /* Created by GCC before and after slash ELF section */
 extern struct slash_command __start_slash;
 extern struct slash_command __stop_slash;
 
-#define slash_command_list_for_each(cmd)	\
+#define slash_command_list_for_each(slash, cmd)	\
 	for (cmd = &__start_slash;		\
 	     cmd < &__stop_slash;		\
 	     cmd++)
+#endif
 
 /* Command-line option parsing */
 int slash_getopt(struct slash *slash, const char *opts)
@@ -370,7 +378,7 @@ slash_command_find(struct slash *slash, char *line, size_t linelen, char **args)
 
 		found = false;
 
-		slash_command_list_for_each(cur) {
+		slash_command_list_for_each(slash, cur) {
 			/* Skip if parent does not match */
 			if (cur->parent != command)
 				continue;
@@ -515,7 +523,7 @@ static void slash_command_help(struct slash *slash, struct slash_command *comman
 	if (slen > 0 && help[slen - 1] != '\n')
 		slash_printf(slash, "\n");
 
-	slash_command_list_for_each(cur) {
+	slash_command_list_for_each(slash, cur) {
 		if (cur->parent == command) {
 			if (first) {
 				slash_printf(slash,
@@ -547,7 +555,7 @@ int slash_execute(struct slash *slash, char *line)
 	if (!command->func) {
 		slash_printf(slash, "Available subcommands in \'%s\' group:\n",
 			     command->name);
-		slash_command_list_for_each(cur) {
+		slash_command_list_for_each(slash, cur) {
 			if (cur->parent == command)
 				slash_command_description(slash, cur);
 		}
@@ -669,7 +677,7 @@ static void slash_complete(struct slash *slash)
 
 	/* Search list for matches */
 	matches = 0;
-	slash_command_list_for_each(cur) {
+	slash_command_list_for_each(slash, cur) {
 		if (!slash_complete_matches(slash, command, cur,
 					    complete, completelen))
 			continue;
@@ -704,7 +712,7 @@ static void slash_complete(struct slash *slash)
 	} else {
 		slash_printf(slash, "\n");
 		/* Non-blocking callers cannot stop here to wait for confirmation. */
-		slash_command_list_for_each(cur) {
+		slash_command_list_for_each(slash, cur) {
 			if (!slash_complete_matches(slash, command, cur,
 						    complete, completelen))
 				continue;
@@ -1311,6 +1319,7 @@ char *slash_readline(struct slash *slash)
 	return line;
 }
 
+#ifndef SLASH_COMPILE_TIME_COMMANDS
 /* Builtin commands */
 static int slash_builtin_help(struct slash *slash)
 {
@@ -1321,7 +1330,7 @@ static int slash_builtin_help(struct slash *slash)
 	/* If no arguments given, just list all top-level commands */
 	if (slash->argc < 2) {
 		slash_printf(slash, "Available commands:\n");
-		slash_command_list_for_each(cur) {
+		slash_command_list_for_each(slash, cur) {
 			if (cur->parent)
 				continue;
 			if (slash_command_is_hidden(slash, cur))
@@ -1391,6 +1400,7 @@ static int slash_builtin_exit(struct slash *slash)
 }
 slash_command(exit, slash_builtin_exit, NULL,
 	      "Exit application");
+#endif
 #endif
 
 void slash_require_activation(struct slash *slash, bool activate)
@@ -1463,6 +1473,25 @@ int slash_init(struct slash *slash,
 
 	return 0;
 }
+
+#ifdef SLASH_COMPILE_TIME_COMMANDS
+int slash_init_with_commands(struct slash *slash,
+			     char *line, size_t line_size,
+			     char *history, size_t history_size,
+			     struct slash_command *commands, size_t command_count)
+{
+	assert(commands != NULL || command_count == 0);
+
+	int init_result = slash_init(slash, line, line_size, history, history_size);
+	if (init_result < 0)
+		return init_result;
+
+	slash->commands = commands;
+	slash->command_count = command_count;
+
+	return 0;
+}
+#endif
 
 struct slash *slash_create(size_t line_size, size_t history_size)
 {
