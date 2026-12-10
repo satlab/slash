@@ -106,6 +106,10 @@ static int cmd_context(struct slash *slash)
 slash_command(context, cmd_context, NULL, NULL,
 	      0, (void *)123);
 
+__slash_command(slash_cmd_completion_first, NULL, abc, cmd_test_sub, NULL, NULL, 0, NULL);
+__slash_command(slash_cmd_completion_second, NULL, ax, cmd_test_sub, NULL, NULL, 0, NULL);
+__slash_command(slash_cmd_completion_third, NULL, abd, cmd_test_sub, NULL, NULL, 0, NULL);
+
 static void slash_test_command(void **state)
 {
 	struct slash *slash = *state;
@@ -200,6 +204,23 @@ static void slash_test_partial(void **state)
 	assert_int_equal(ret, -ENOENT);
 }
 
+static void slash_test_unsorted_completion_retains_common_prefix(void **state)
+{
+	struct slash *slash = *state;
+	struct slash_input_state input_state;
+	char *completed_line = NULL;
+	int input_result;
+
+	slash_input_begin(slash, &input_state);
+	input_result = slash_input_byte(slash, &input_state, 'a', &completed_line);
+	assert_int_equal(input_result, SLASH_INPUT_PENDING);
+	input_result = slash_input_byte(slash, &input_state, '\t', &completed_line);
+	assert_int_equal(input_result, SLASH_INPUT_PENDING);
+	input_result = slash_input_byte(slash, &input_state, '\n', &completed_line);
+	assert_int_equal(input_result, SLASH_INPUT_LINE);
+	assert_string_equal(completed_line, "a");
+}
+
 static int setup(void **state)
 {
 	struct slash *slash = slash_create(LINE_SIZE, HISTORY_SIZE);
@@ -228,6 +249,7 @@ int main(void)
 		cmocka_unit_test(slash_test_privileged_command),
 		cmocka_unit_test(slash_test_context_command),
 		cmocka_unit_test(slash_test_partial),
+		cmocka_unit_test(slash_test_unsorted_completion_retains_common_prefix),
 	};
 
 	return cmocka_run_group_tests(tests, setup, teardown);
