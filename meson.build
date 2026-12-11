@@ -22,6 +22,7 @@ slash_lib = library('slash', 'src/slash.c', include_directories: slash_inc,
   c_args: slash_compile_args, link_args: slash_link_args)
 slash_dep = declare_dependency(link_with: slash_lib, include_directories: slash_inc,
   compile_args: slash_compile_args, link_args: slash_link_args)
+meson.override_dependency('slash', slash_dep)
 
 if not meson.is_subproject()
   cmocka_dep = dependency('cmocka')
