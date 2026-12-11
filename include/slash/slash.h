@@ -26,6 +26,7 @@
 
 #include <stdio.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef SLASH_HAVE_TERMIOS_H
 #include <termios.h>
@@ -224,6 +225,9 @@ typedef int (*slash_func_t)(struct slash *slash);
 /* Wait function prototype */
 typedef int (*slash_waitfunc_t)(struct slash *slash, unsigned int ms);
 
+typedef void (*slash_write_bytes_fn)(void *context, const void *bytes, size_t size_bytes);
+typedef void (*slash_flush_fn)(void *context);
+
 /* Command return values */
 #define SLASH_EXIT	( 1)
 #define SLASH_SUCCESS	( 0)
@@ -325,6 +329,11 @@ struct slash {
 #endif
 	FILE *file_write;
 	FILE *file_read;
+	slash_write_bytes_fn write_bytes;
+	slash_flush_fn flush;
+	void *output_context;
+	char *format_buffer;
+	size_t format_capacity_bytes;
 	slash_waitfunc_t waitfunc;
 	bool use_activate;
 	bool privileged;
@@ -410,6 +419,10 @@ void slash_destroy(struct slash *slash);
 int slash_init(struct slash *slash,
 	       char *line, size_t line_size,
 	       char *history, size_t history_size);
+
+void slash_set_output_callbacks(struct slash *slash, slash_write_bytes_fn write_bytes,
+				slash_flush_fn flush, void *output_context,
+				char *format_buffer, size_t format_capacity_bytes);
 
 #ifdef SLASH_COMPILE_TIME_COMMANDS
 int slash_init_with_commands(struct slash *slash,
@@ -524,11 +537,6 @@ int slash_set_wait_interruptible(struct slash *slash, slash_waitfunc_t waitfunc)
  * slash_printf() - Print formatted data.
  * @slash: slash context.
  * @format: Format string.
- *
- * This function prints formatted string to the output file pointer.
- *
- * Return: This function is just a wrapper around printf and thus has the same
- * return value.
  */
 int slash_printf(struct slash *slash, const char *format, ...);
 

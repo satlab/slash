@@ -176,13 +176,39 @@ static int slash_restore_term(struct slash *slash)
 	return 0;
 }
 
+void slash_set_output_callbacks(struct slash *slash, slash_write_bytes_fn write_bytes,
+				slash_flush_fn flush, void *output_context,
+				char *format_buffer, size_t format_capacity_bytes)
+{
+	assert(write_bytes != NULL);
+	assert(format_buffer != NULL);
+	assert(format_capacity_bytes > 0);
+
+	slash->write_bytes = write_bytes;
+	slash->flush = flush;
+	slash->output_context = output_context;
+	slash->format_buffer = format_buffer;
+	slash->format_capacity_bytes = format_capacity_bytes;
+}
+
 static int slash_write(struct slash *slash, const char *buf, size_t count)
 {
+	if (slash->write_bytes) {
+		slash->write_bytes(slash->output_context, buf, count);
+		return (int)count;
+	}
+
 	return fwrite(buf, 1, count, slash->file_write) == count ? (int)count : -1;
 }
 
 static int slash_write_flush(struct slash *slash)
 {
+	if (slash->write_bytes) {
+		if (slash->flush)
+			slash->flush(slash->output_context);
+		return 0;
+	}
+
 	return fflush(slash->file_write) == 0 ? 0 : -1;
 }
 
@@ -283,9 +309,18 @@ int slash_printf(struct slash *slash, const char *format, ...)
 
 	va_start(args, format);
 
-	ret = vfprintf(slash->file_write, format, args);
+	if (slash->write_bytes)
+		ret = vsnprintf(slash->format_buffer, slash->format_capacity_bytes, format, args);
+	else
+		ret = vfprintf(slash->file_write, format, args);
 
 	va_end(args);
+
+	if (slash->write_bytes) {
+		if (ret < 0 || (size_t)ret >= slash->format_capacity_bytes)
+			return -1;
+		return slash_write(slash, slash->format_buffer, ret);
+	}
 
 	return ret;
 }
