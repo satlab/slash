@@ -26,6 +26,7 @@
 
 #include <stdio.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef SLASH_HAVE_TERMIOS_H
 #include <termios.h>
@@ -224,6 +225,9 @@ typedef int (*slash_func_t)(struct slash *slash);
 /* Wait function prototype */
 typedef int (*slash_waitfunc_t)(struct slash *slash, unsigned int ms);
 
+typedef void (*slash_write_bytes_fn)(void *context, const void *bytes, size_t size_bytes);
+typedef void (*slash_flush_fn)(void *context);
+
 /* Command return values */
 #define SLASH_EXIT	( 1)
 #define SLASH_SUCCESS	( 0)
@@ -234,6 +238,11 @@ typedef int (*slash_waitfunc_t)(struct slash *slash, unsigned int ms);
 #define SLASH_ENOMEM	(-5)
 #define SLASH_ENOENT	(-6)
 #define SLASH_EHELP	(-7)
+
+/* Incremental input return values */
+#define SLASH_INPUT_PENDING	(0)
+#define SLASH_INPUT_LINE	(1)
+#define SLASH_INPUT_EXIT	(2)
 
 /**
  * struct slash_command - Command description.
@@ -257,6 +266,21 @@ struct slash_command {
 	unsigned int flags;
 	void *context;
 	struct slash_command *parent;
+};
+
+/**
+ * struct slash_input_state - Incremental line input state.
+ * @escaped: True while decoding bytes received after ESC.
+ * @escape_length: Number of bytes stored in @escape.
+ * @escape: Pending bytes received after ESC while decoding control sequences.
+ *
+ * This state is owned by the caller. Reset it with slash_input_begin() before
+ * feeding bytes for a new line.
+ */
+struct slash_input_state {
+	bool escaped;
+	unsigned int escape_length;
+	int escape[3];
 };
 
 /**
@@ -305,6 +329,11 @@ struct slash {
 #endif
 	FILE *file_write;
 	FILE *file_read;
+	slash_write_bytes_fn write_bytes;
+	slash_flush_fn flush;
+	void *output_context;
+	char *format_buffer;
+	size_t format_capacity_bytes;
 	slash_waitfunc_t waitfunc;
 	bool use_activate;
 	bool privileged;
@@ -338,6 +367,11 @@ struct slash {
 	char *argv[SLASH_ARG_MAX + 1];
 	int argc;
 	void *context;
+
+#ifdef SLASH_COMPILE_TIME_COMMANDS
+	struct slash_command *commands;
+	size_t command_count;
+#endif
 
 	/* getopt state */
 	char *optarg;
@@ -386,6 +420,17 @@ int slash_init(struct slash *slash,
 	       char *line, size_t line_size,
 	       char *history, size_t history_size);
 
+void slash_set_output_callbacks(struct slash *slash, slash_write_bytes_fn write_bytes,
+				slash_flush_fn flush, void *output_context,
+				char *format_buffer, size_t format_capacity_bytes);
+
+#ifdef SLASH_COMPILE_TIME_COMMANDS
+int slash_init_with_commands(struct slash *slash,
+			     char *line, size_t line_size,
+			     char *history, size_t history_size,
+			     struct slash_command *commands, size_t command_count);
+#endif
+
 
 /**
  * slash_refresh() - Write current line buffer to terminal.
@@ -407,6 +452,34 @@ void slash_reset(struct slash *slash);
  * @prompt: Prompt to print before command line.
  */
 void slash_set_prompt(struct slash *slash, const char *prompt);
+
+/**
+ * slash_input_begin() - Start incremental input for a new line.
+ * @slash: slash context.
+ * @state: Caller-owned incremental input state.
+ *
+ * This resets the current line buffer, refreshes the prompt, and clears the
+ * incremental input state. The same @state must then be reused for each
+ * subsequent slash_input_byte() call until a line is completed or the console
+ * exits.
+ */
+void slash_input_begin(struct slash *slash, struct slash_input_state *state);
+
+/**
+ * slash_input_byte() - Feed one byte into the line editor.
+ * @slash: slash context.
+ * @state: State previously initialized with slash_input_begin().
+ * @c: Next input byte.
+ * @line: Output line pointer. Set to slash->buffer when a line completes.
+ *
+ * Return: SLASH_INPUT_PENDING while the line is still being edited,
+ * SLASH_INPUT_LINE when a complete line is available in @line, or
+ * SLASH_INPUT_EXIT when the user requested EOF on an empty line.
+ */
+int slash_input_byte(struct slash *slash,
+		     struct slash_input_state *state,
+		     int c,
+		     char **line);
 
 /**
  * slash_readline() - Read line from user.
@@ -464,11 +537,6 @@ int slash_set_wait_interruptible(struct slash *slash, slash_waitfunc_t waitfunc)
  * slash_printf() - Print formatted data.
  * @slash: slash context.
  * @format: Format string.
- *
- * This function prints formatted string to the output file pointer.
- *
- * Return: This function is just a wrapper around printf and thus has the same
- * return value.
  */
 int slash_printf(struct slash *slash, const char *format, ...);
 

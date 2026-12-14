@@ -1,0 +1,1 @@
+option('compile_time_commands', type: 'boolean', value: false)

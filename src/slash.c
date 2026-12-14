@@ -34,6 +34,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <assert.h>
 
 #ifdef SLASH_HAVE_TERMIOS_H
 #include <termios.h>
@@ -50,14 +51,21 @@
 #define CONTROL(code) (code - '@')
 #define ESCAPE(code) "\x1b[" code
 
+#ifdef SLASH_COMPILE_TIME_COMMANDS
+#define slash_command_list_for_each(slash, cmd) \
+	for (cmd = (slash)->commands; \
+	     (slash)->command_count != 0 && cmd < (slash)->commands + (slash)->command_count; \
+	     cmd++)
+#else
 /* Created by GCC before and after slash ELF section */
 extern struct slash_command __start_slash;
 extern struct slash_command __stop_slash;
 
-#define slash_command_list_for_each(cmd)	\
+#define slash_command_list_for_each(slash, cmd)	\
 	for (cmd = &__start_slash;		\
 	     cmd < &__stop_slash;		\
 	     cmd++)
+#endif
 
 /* Command-line option parsing */
 int slash_getopt(struct slash *slash, const char *opts)
@@ -168,13 +176,39 @@ static int slash_restore_term(struct slash *slash)
 	return 0;
 }
 
+void slash_set_output_callbacks(struct slash *slash, slash_write_bytes_fn write_bytes,
+				slash_flush_fn flush, void *output_context,
+				char *format_buffer, size_t format_capacity_bytes)
+{
+	assert(write_bytes != NULL);
+	assert(format_buffer != NULL);
+	assert(format_capacity_bytes > 0);
+
+	slash->write_bytes = write_bytes;
+	slash->flush = flush;
+	slash->output_context = output_context;
+	slash->format_buffer = format_buffer;
+	slash->format_capacity_bytes = format_capacity_bytes;
+}
+
 static int slash_write(struct slash *slash, const char *buf, size_t count)
 {
+	if (slash->write_bytes) {
+		slash->write_bytes(slash->output_context, buf, count);
+		return (int)count;
+	}
+
 	return fwrite(buf, 1, count, slash->file_write) == count ? (int)count : -1;
 }
 
 static int slash_write_flush(struct slash *slash)
 {
+	if (slash->write_bytes) {
+		if (slash->flush)
+			slash->flush(slash->output_context);
+		return 0;
+	}
+
 	return fflush(slash->file_write) == 0 ? 0 : -1;
 }
 
@@ -196,6 +230,20 @@ static int slash_getchar(struct slash *slash)
 		return -EIO;
 
 	return c;
+}
+
+static void slash_history_add(struct slash *slash, char *line);
+
+static int slash_finish_input(struct slash *slash, char *ret, char **line)
+{
+	slash_putchar(slash, '\n');
+	slash_history_add(slash, slash->buffer);
+	*line = ret;
+
+	if (ret == NULL)
+		return SLASH_INPUT_EXIT;
+
+	return SLASH_INPUT_LINE;
 }
 
 static void slash_mark_changed(struct slash *slash, size_t start, size_t end)
@@ -261,9 +309,18 @@ int slash_printf(struct slash *slash, const char *format, ...)
 
 	va_start(args, format);
 
-	ret = vfprintf(slash->file_write, format, args);
+	if (slash->write_bytes)
+		ret = vsnprintf(slash->format_buffer, slash->format_capacity_bytes, format, args);
+	else
+		ret = vfprintf(slash->file_write, format, args);
 
 	va_end(args);
+
+	if (slash->write_bytes) {
+		if (ret < 0 || (size_t)ret >= slash->format_capacity_bytes)
+			return -1;
+		return slash_write(slash, slash->format_buffer, ret);
+	}
 
 	return ret;
 }
@@ -356,7 +413,7 @@ slash_command_find(struct slash *slash, char *line, size_t linelen, char **args)
 
 		found = false;
 
-		slash_command_list_for_each(cur) {
+		slash_command_list_for_each(slash, cur) {
 			/* Skip if parent does not match */
 			if (cur->parent != command)
 				continue;
@@ -501,7 +558,7 @@ static void slash_command_help(struct slash *slash, struct slash_command *comman
 	if (slen > 0 && help[slen - 1] != '\n')
 		slash_printf(slash, "\n");
 
-	slash_command_list_for_each(cur) {
+	slash_command_list_for_each(slash, cur) {
 		if (cur->parent == command) {
 			if (first) {
 				slash_printf(slash,
@@ -533,7 +590,7 @@ int slash_execute(struct slash *slash, char *line)
 	if (!command->func) {
 		slash_printf(slash, "Available subcommands in \'%s\' group:\n",
 			     command->name);
-		slash_command_list_for_each(cur) {
+		slash_command_list_for_each(slash, cur) {
 			if (cur->parent == command)
 				slash_command_description(slash, cur);
 		}
@@ -591,26 +648,6 @@ static char *slash_last_word(char *line, size_t len, size_t *lastlen)
 	}
 
 	return word;
-}
-
-static bool slash_complete_confirm(struct slash *slash, int matches)
-{
-	char c = 'y';
-
-	if (matches <= SLASH_SHOW_MAX)
-		return true;
-
-	slash_printf(slash, "Display all %d possibilities? (y or n) ", matches);
-	do {
-		if (c != 'y')
-			slash_bell(slash);
-		c = slash_getchar(slash);
-	} while (c != 'y' && c != 'n' && c != '\t' &&
-		(isprint((int)c) || isspace((int)c)));
-
-	slash_printf(slash, "\n");
-
-	return (c == 'y' || c == '\t');
 }
 
 static int slash_prefix_length(const char *s1, const char *s2)
@@ -675,7 +712,7 @@ static void slash_complete(struct slash *slash)
 
 	/* Search list for matches */
 	matches = 0;
-	slash_command_list_for_each(cur) {
+	slash_command_list_for_each(slash, cur) {
 		if (!slash_complete_matches(slash, command, cur,
 					    complete, completelen))
 			continue;
@@ -687,7 +724,9 @@ static void slash_complete(struct slash *slash)
 			prefix = cur;
 			prefixlen = strlen(prefix->name);
 		} else {
-			prefixlen = slash_prefix_length(prefix->name, cur->name);
+			size_t common_prefix_length = slash_prefix_length(prefix->name, cur->name);
+			if (common_prefix_length < prefixlen)
+				prefixlen = common_prefix_length;
 		}
 	}
 
@@ -707,15 +746,13 @@ static void slash_complete(struct slash *slash)
 		slash_bell(slash);
 	} else {
 		slash_printf(slash, "\n");
-		if (slash_complete_confirm(slash, matches)) {
-			/* List matches */
-			slash_command_list_for_each(cur) {
-				if (!slash_complete_matches(slash, command, cur,
-							    complete, completelen))
-					continue;
+		/* Non-blocking callers cannot stop here to wait for confirmation. */
+		slash_command_list_for_each(slash, cur) {
+			if (!slash_complete_matches(slash, command, cur,
+						    complete, completelen))
+				continue;
 
-				slash_command_description(slash, cur);
-			}
+			slash_command_description(slash, cur);
 		}
 		slash->refresh_full = true;
 	}
@@ -1138,133 +1175,186 @@ void slash_set_prompt(struct slash *slash, const char *prompt)
 	slash->prompt_length = strlen(prompt);
 }
 
-char *slash_readline(struct slash *slash)
+void slash_input_begin(struct slash *slash, struct slash_input_state *state)
 {
-	char *ret = slash->buffer;
-	int c, esc[3];
-	bool done = false, escaped = false;
+	memset(state, 0, sizeof(*state));
 
 	/* Reset buffer */
 	slash_reset(slash);
 	slash_refresh(slash);
-
-	while (!done && ((c = slash_getchar(slash)) >= 0)) {
-		if (escaped) {
-			esc[0] = c;
-			esc[1] = slash_getchar(slash);
-
-			if (esc[0] == '[' && esc[1] == 'A') {
-				slash_arrow_up(slash);
-			} else if (esc[0] == '[' && esc[1] == 'B') {
-				slash_arrow_down(slash);
-			} else if (esc[0] == '[' && esc[1] == 'C') {
-				slash_arrow_right(slash);
-			} else if (esc[0] == '[' && esc[1] == 'D') {
-				slash_arrow_left(slash);
-			} else if (esc[0] == '[' && (esc[1] > '0' &&
-						     esc[1] < '7')) {
-				esc[2] = slash_getchar(slash);
-				if (esc[1] == '3' && esc[2] == '~')
-					slash_delete(slash);
-			} else if (esc[0] == 'O' && esc[1] == 'H') {
-				slash->cursor = 0;
-			} else if (esc[0] == 'O' && esc[1] == 'F') {
-				slash->cursor = slash->length;
-			} else if (esc[0] == '1' && esc[1] == '~') {
-				slash->cursor = 0;
-			} else if (esc[0] == '4' && esc[1] == '[') {
-				esc[2] = slash_getchar(slash);
-				if (esc[2] == '~')
-					slash->cursor = slash->length;
-			}
-			escaped = false;
-		} else if (iscntrl(c)) {
-			switch (c) {
-			case CONTROL('A'):
-				slash->cursor = 0;
-				break;
-			case CONTROL('B'):
-				slash_arrow_left(slash);
-				break;
-			case CONTROL('C'):
-				slash_reset(slash);
-				done = true;
-				break;
-			case CONTROL('D'):
-				if (slash->length > 0) {
-					slash_delete(slash);
-				} else {
-#ifndef SLASH_NO_EXIT
-					if (!slash->exit_inhibit)
-						ret = NULL;
-#endif
-					done = true;
-				}
-				break;
-			case CONTROL('E'):
-				slash->cursor = slash->length;
-				break;
-			case CONTROL('F'):
-				slash_arrow_right(slash);
-				break;
-			case CONTROL('K'):
-				slash->length = slash->cursor;
-				slash->buffer[slash->length] = '\0';
-				break;
-			case CONTROL('L'):
-				slash_clear_screen(slash);
-				break;
-			case CONTROL('N'):
-				slash_arrow_down(slash);
-				break;
-			case CONTROL('P'):
-				slash_arrow_up(slash);
-				break;
-			case CONTROL('T'):
-				slash_swap(slash);
-				break;
-			case CONTROL('U'):
-				slash->cursor = 0;
-				slash->length = 0;
-				slash->buffer[0] = '\0';
-				break;
-			case CONTROL('W'):
-				slash_delete_word(slash);
-				break;
-			case '\t':
-				slash_complete(slash);
-				break;
-			case '\r':
-			case '\n':
-				done = true;
-				break;
-			case '\b':
-			case DEL:
-				slash_backspace(slash);
-				break;
-			case ESC:
-				escaped = true;
-				break;
-			default:
-				/* Unknown control */
-				break;
-			}
-		} else if (isprint(c)) {
-			/* Add to buffer */
-			slash_insert(slash, c);
-		}
-
-		slash_refresh(slash);
-
-		slash->last_char = c;
-	}
-
-	slash_putchar(slash, '\n');
-	slash_history_add(slash, slash->buffer);
-
-	return ret;
 }
 
+/*
+ * Keep escape decoding in one place. Incremental input and blocking readline
+ * share this exact parser so the byte-by-byte path does not drift.
+ */
+static void slash_handle_escape_sequence(struct slash *slash,
+					 struct slash_input_state *state,
+					 int c)
+{
+	state->escape[state->escape_length++] = c;
+
+	if (state->escape_length == 1)
+		return;
+
+	if (state->escape_length == 2) {
+		if (state->escape[0] == '[' && state->escape[1] == 'A') {
+			slash_arrow_up(slash);
+		} else if (state->escape[0] == '[' && state->escape[1] == 'B') {
+			slash_arrow_down(slash);
+		} else if (state->escape[0] == '[' && state->escape[1] == 'C') {
+			slash_arrow_right(slash);
+		} else if (state->escape[0] == '[' && state->escape[1] == 'D') {
+			slash_arrow_left(slash);
+		} else if (state->escape[0] == 'O' && state->escape[1] == 'H') {
+			slash->cursor = 0;
+		} else if (state->escape[0] == 'O' && state->escape[1] == 'F') {
+			slash->cursor = slash->length;
+		} else if (state->escape[0] == '1' && state->escape[1] == '~') {
+			slash->cursor = 0;
+		} else if (state->escape[0] == '[' &&
+			   (state->escape[1] > '0' && state->escape[1] < '7')) {
+			return;
+		} else if (state->escape[0] == '4' && state->escape[1] == '[') {
+			return;
+		}
+
+		state->escaped = false;
+		state->escape_length = 0;
+		return;
+	}
+
+	if (state->escape[0] == '[' &&
+	    state->escape[1] == '3' &&
+	    state->escape[2] == '~') {
+		slash_delete(slash);
+	} else if (state->escape[0] == '4' &&
+		   state->escape[1] == '[' &&
+		   state->escape[2] == '~') {
+		slash->cursor = slash->length;
+	}
+
+	state->escaped = false;
+	state->escape_length = 0;
+}
+
+int slash_input_byte(struct slash *slash,
+		     struct slash_input_state *state,
+		     int c,
+		     char **line)
+{
+	char *ret = slash->buffer;
+	bool done = false;
+
+	*line = NULL;
+
+	if (state->escaped) {
+		slash_handle_escape_sequence(slash, state, c);
+	} else if (iscntrl(c)) {
+		switch (c) {
+		case CONTROL('A'):
+			slash->cursor = 0;
+			break;
+		case CONTROL('B'):
+			slash_arrow_left(slash);
+			break;
+		case CONTROL('C'):
+			slash_reset(slash);
+			done = true;
+			break;
+		case CONTROL('D'):
+			if (slash->length > 0) {
+				slash_delete(slash);
+			} else {
+#ifndef SLASH_NO_EXIT
+				if (!slash->exit_inhibit)
+					ret = NULL;
+#endif
+				done = true;
+			}
+			break;
+		case CONTROL('E'):
+			slash->cursor = slash->length;
+			break;
+		case CONTROL('F'):
+			slash_arrow_right(slash);
+			break;
+		case CONTROL('K'):
+			slash->length = slash->cursor;
+			slash->buffer[slash->length] = '\0';
+			break;
+		case CONTROL('L'):
+			slash_clear_screen(slash);
+			break;
+		case CONTROL('N'):
+			slash_arrow_down(slash);
+			break;
+		case CONTROL('P'):
+			slash_arrow_up(slash);
+			break;
+		case CONTROL('T'):
+			slash_swap(slash);
+			break;
+		case CONTROL('U'):
+			slash->cursor = 0;
+			slash->length = 0;
+			slash->buffer[0] = '\0';
+			break;
+		case CONTROL('W'):
+			slash_delete_word(slash);
+			break;
+		case '\t':
+			slash_complete(slash);
+			break;
+		case '\r':
+		case '\n':
+			done = true;
+			break;
+		case '\b':
+		case DEL:
+			slash_backspace(slash);
+			break;
+		case ESC:
+			state->escaped = true;
+			state->escape_length = 0;
+			break;
+		default:
+			/* Unknown control */
+			break;
+		}
+	} else if (isprint(c)) {
+		/* Add to buffer */
+		slash_insert(slash, c);
+	}
+
+	slash_refresh(slash);
+	slash->last_char = c;
+
+	if (!done)
+		return SLASH_INPUT_PENDING;
+
+	return slash_finish_input(slash, ret, line);
+}
+
+char *slash_readline(struct slash *slash)
+{
+	struct slash_input_state state;
+	char *line = NULL;
+	int c;
+
+	slash_input_begin(slash, &state);
+
+	while ((c = slash_getchar(slash)) >= 0) {
+		const int ret = slash_input_byte(slash, &state, c, &line);
+		if (ret == SLASH_INPUT_LINE || ret == SLASH_INPUT_EXIT)
+			return line;
+	}
+
+	slash_finish_input(slash, slash->buffer, &line);
+	return line;
+}
+
+#ifndef SLASH_COMPILE_TIME_COMMANDS
 /* Builtin commands */
 static int slash_builtin_help(struct slash *slash)
 {
@@ -1275,7 +1365,7 @@ static int slash_builtin_help(struct slash *slash)
 	/* If no arguments given, just list all top-level commands */
 	if (slash->argc < 2) {
 		slash_printf(slash, "Available commands:\n");
-		slash_command_list_for_each(cur) {
+		slash_command_list_for_each(slash, cur) {
 			if (cur->parent)
 				continue;
 			if (slash_command_is_hidden(slash, cur))
@@ -1345,6 +1435,7 @@ static int slash_builtin_exit(struct slash *slash)
 }
 slash_command(exit, slash_builtin_exit, NULL,
 	      "Exit application");
+#endif
 #endif
 
 void slash_require_activation(struct slash *slash, bool activate)
@@ -1417,6 +1508,25 @@ int slash_init(struct slash *slash,
 
 	return 0;
 }
+
+#ifdef SLASH_COMPILE_TIME_COMMANDS
+int slash_init_with_commands(struct slash *slash,
+			     char *line, size_t line_size,
+			     char *history, size_t history_size,
+			     struct slash_command *commands, size_t command_count)
+{
+	assert(commands != NULL || command_count == 0);
+
+	int init_result = slash_init(slash, line, line_size, history, history_size);
+	if (init_result < 0)
+		return init_result;
+
+	slash->commands = commands;
+	slash->command_count = command_count;
+
+	return 0;
+}
+#endif
 
 struct slash *slash_create(size_t line_size, size_t history_size)
 {
